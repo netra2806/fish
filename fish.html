@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Koi · Living ASCII</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
+  <style>
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: 'Inter', sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body class="transition-colors duration-500">
+  <!-- Main ASCII Pond Canvas -->
+  <canvas id="pond"></canvas>
+
+  <!-- Floating Theme Toggle Button (Only UI control) -->
+  <div class="fixed bottom-5 right-5 z-20">
+    <button
+      id="themeBtn"
+      type="button"
+      aria-label="Toggle color theme"
+      class="flex items-center gap-2 px-4 py-2.5 rounded-full text-xs font-medium tracking-wide shadow-lg backdrop-blur-md transition-all duration-300 active:scale-95 border"
+    >
+      <span id="themeIcon" class="text-sm leading-none">☀</span>
+      <span id="themeLabel">Light</span>
+    </button>
+  </div>
+
+  <script>
+    (function () {
+      const cv = document.getElementById('pond');
+      const ctx = cv.getContext('2d', { alpha: false });
+      const themeBtn = document.getElementById('themeBtn');
+      const themeIcon = document.getElementById('themeIcon');
+      const themeLabel = document.getElementById('themeLabel');
+
+      // Permanent 0.6x meditative swimming speed
+      const SPEED_MULT = 0.6;
+
+      // Theme state (defaults to dark mode)
+      let isDark = true;
+
+      // Palettes for Dark & Light pond environments
+      const THEMES = {
+        dark: {
+          bg: '#090d11',
+          water: '#182430',
+          ripple: '#2c4257',
+          // Fish 0: Crimson Kohaku Koi
+          fish0: ['#6e1418', '#b82429', '#ef4444', '#fca5a5'],
+          // Fish 1: Warm Ivory / Pearl Koi
+          fish1: ['#64748b', '#94a3b8', '#e2e8f0', '#ffffff'],
+          btnClass: 'bg-slate-900/75 text-slate-200 border-slate-700/70 hover:bg-slate-800/90'
+        },
+        light: {
+          bg: '#f4f1ea',
+          water: '#dcd6c8',
+          ripple: '#bfb6a3',
+          // Fish 0: Crimson Kohaku Koi
+          fish0: ['#f87171', '#dc2626', '#991b1b', '#7f1d1d'],
+          // Fish 1: Deep Sumi-Ink Koi
+          fish1: ['#94a3b8', '#475569', '#1e293b', '#090d16'],
+          btnClass: 'bg-white/80 text-slate-800 border-stone-300/80 hover:bg-white'
+        }
+      };
+
+      // ASCII character density ramp from soft water/fin edges to dense core
+      const DENSITY_CHARS = ['.', ':', '-', '~', '+', '*', 'o', 's', '%', '#', '@'];
+      const WATER_CHARS = ['.', '·', '`', ',', '~'];
+
+      // Viewport & grid metrics
+      let W = 0, H = 0, dpr = 1;
+      let Cx = 0, Cy = 0;
+      let cellW = 6, cellH = 10;
+      let cols = 0, rows = 0;
+      let orbitRx = 140, orbitRy = 140;
+      let fishScale = 1;
+
+      // Grid buffers for crisp single-pass ASCII rendering
+      let gridLayer = new Uint8Array(0); // 0: empty, 1: fin/edge, 2: mid body, 3: core
+      let gridFish = new Uint8Array(0);  // 0: none, 1: fish0, 2: fish1
+      let gridShade = new Uint8Array(0); // 0..3 shade index
+      let gridSeed = new Uint16Array(0); // deterministic char variation
+
+      // Interactive pond ripples
+      const ripples = [];
+
+      function applyThemeUI() {
+        const t = isDark ? THEMES.dark : THEMES.light;
+        document.body.style.backgroundColor = t.bg;
+        themeBtn.className =
+          'flex items-center gap-2 px-4 py-2.5 rounded-full text-xs font-medium tracking-wide shadow-lg backdrop-blur-md transition-all duration-300 active:scale-95 border ' +
+          t.btnClass;
+        themeIcon.textContent = isDark ? '☀' : '☾';
+        themeLabel.textContent = isDark ? 'Light' : 'Dark';
+      }
+
+      themeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        isDark = !isDark;
+        applyThemeUI();
+      });
+
+      // Spawn subtle water ripple on pointer interaction
+      function addRipple(x, y) {
+        ripples.push({
+          x,
+          y,
+          r: 4,
+          maxR: Math.min(W, H) * 0.28,
+          alpha: 1
+        });
+        if (ripples.length > 8) ripples.shift();
+      }
+
+      cv.addEventListener('pointerdown', (e) => {
+        addRipple(e.clientX, e.clientY);
+      });
+
+      // Responsive canvas sizing & orbit calculation
+      function fit() {
+        W = window.innerWidth;
+        H = window.innerHeight;
+        const maxDpr = W * H > 1800000 ? 1.5 : 2;
+        dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+
+        cv.width = Math.round(W * dpr);
+        cv.height = Math.round(H * dpr);
+        cv.style.width = W + 'px';
+        cv.style.height = H + 'px';
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        Cx = W * 0.5;
+        Cy = H * 0.5;
+
+        const minDim = Math.min(W, H);
+        // Scale ASCII cell size smoothly for mobile through desktop
+        cellH = Math.max(7, Math.min(12, Math.round(minDim / 72)));
+        cellW = Math.max(4.5, cellH * 0.6);
+
+        cols = Math.ceil(W / cellW) + 1;
+        rows = Math.ceil(H / cellH) + 1;
+
+        const total = cols * rows;
+        gridLayer = new Uint8Array(total);
+        gridFish = new Uint8Array(total);
+        gridShade = new Uint8Array(total);
+        gridSeed = new Uint16Array(total);
+
+        // Orbit radius sized so both fish form a balanced yin-yang circle with a clear mouth-to-tail gap
+        const radius = minDim * 0.255;
+        orbitRx = radius;
+        orbitRy = radius;
+        fishScale = minDim / 560;
+      }
+
+      // Stamp an ASCII grid cell safely
+      function plotCell(px, py, layer, fishId, shade, seed) {
+        const gc = Math.floor(px / cellW);
+        const gr = Math.floor(py / cellH);
+        if (gc < 0 || gc >= cols || gr < 0 || gr >= rows) return;
+        const idx = gr * cols + gc;
+        if (layer >= gridLayer[idx]) {
+          gridLayer[idx] = layer;
+          gridFish[idx] = fishId;
+          gridShade[idx] = shade;
+          gridSeed[idx] = seed;
+        }
+      }
+
+      /**
+       * Procedurally stamps a curved, undulating koi fish along a circular arc.
+       * @param {number} headAngle - Current angular position of the fish's nose (radians)
+       * @param {number} swimPhase - Oscillation phase for body & tail undulation
+       * @param {number} fishId    - 1 for Crimson Kohaku, 2 for Sumi/Ivory Koi
+       */
+      function stampCurvedKoi(headAngle, swimPhase, fishId) {
+        // Angular body length (~126 deg = 2.20 rad) leaves a distinct ~54 deg open-water gap
+        // between each fish's nose and the other fish's tail in a 180-deg yin-yang orbit.
+        const bodyArc = 2.18;
+        const bodySteps = 68;
+        const stepSize = Math.max(3.2, cellW * 0.68);
+
+        for (let i = 0; i <= bodySteps; i++) {
+          // u = 0 at mouth/nose, u = 1 at tip of caudal (tail) fin
+          const u = i / bodySteps;
+
+          // Clockwise swimming: head is at headAngle, body trails counter-clockwise (-u * bodyArc)
+          const theta = headAngle - u * bodyArc;
+
+          // Undulating S-wave increasing smoothly from head toward tail
+          const waveAmp = (0.015 + Math.pow(u, 1.45) * 0.14) * orbitRx;
+          const wave = Math.sin(swimPhase - u * 5.4) * waveAmp;
+
+          // Spine centerline point on the orbit
+          const rSpine = orbitRx + wave;
+          const sx = Cx + Math.cos(theta) * rSpine;
+          const sy = Cy + Math.sin(theta) * rSpine;
+
+          // Radial unit vector (pointing outward from pond center)
+          const rx = Math.cos(theta);
+          const ry = Math.sin(theta);
+
+          // Koi anatomical width profile along spine u in [0..1]
+          let halfWidth = 0;
+          if (u < 0.22) {
+            // Rounded snout tapering smoothly into broad shoulders
+            const t = u / 0.22;
+            halfWidth = 22 * Math.sin(t * Math.PI * 0.5);
+          } else if (u < 0.74) {
+            // Muscular torso tapering gradually toward caudal peduncle
+            const t = (u - 0.22) / 0.52;
+            halfWidth = 22 * (1 - t * 0.76);
+          } else {
+            // Flowing, flared caudal tail fin
+            const t = (u - 0.74) / 0.26;
+            halfWidth = 5.3 + Math.sin(t * Math.PI * 0.78) * 15.5;
+          }
+          halfWidth *= fishScale;
+
+          // Pectoral fins (around u = 0.24..0.38)
+          if (u > 0.23 && u < 0.39) {
+            const finT = (u - 0.23) / 0.16;
+            const finReach = Math.sin(finT * Math.PI) * 19 * fishScale;
+            const finSweep = Math.sin(swimPhase * 0.8 - 0.8) * 3.5 * fishScale;
+            for (const side of [-1, 1]) {
+              const stepsFin = Math.ceil(finReach / stepSize);
+              for (let f = 1; f <= stepsFin; f++) {
+                const frac = f / stepsFin;
+                const dist = halfWidth * 0.7 + frac * finReach;
+                // Sweep fin slightly backward along tangent
+                const tx = -ry;
+                const ty = rx;
+                const fx = sx + rx * (side * dist) - tx * (frac * 8 * fishScale + finSweep);
+                const fy = sy + ry * (side * dist) - ty * (frac * 8 * fishScale + finSweep);
+                plotCell(fx, fy, 1, fishId, frac > 0.55 ? 0 : 1, (i * 19 + f * 7) & 511);
+              }
+            }
+          }
+
+          // Fill cross-section across the koi's width
+          const radialSteps = Math.max(1, Math.ceil(halfWidth / stepSize));
+          const isTail = u > 0.75;
+
+          for (let s = -radialSteps; s <= radialSteps; s++) {
+            const normR = radialSteps === 0 ? 0 : s / radialSteps; // -1..1
+            const absR = Math.abs(normR);
+
+            // Forked notch in the center of the tail tip
+            if (isTail && u > 0.88 && absR < (u - 0.88) * 4.2) {
+              continue;
+            }
+
+            const px = sx + rx * (normR * halfWidth);
+            const py = sy + ry * (normR * halfWidth);
+
+            // Determine visual layer and shading for 3D cylindrical volume + dorsal ridge
+            let layer = 2;
+            let shade = 2;
+
+            if (isTail) {
+              layer = 1;
+              shade = absR > 0.65 ? 0 : 1;
+            } else if (absR > 0.78) {
+              layer = 1;
+              shade = 0;
+            } else if (absR < 0.32 && u > 0.12 && u < 0.72) {
+              // Bright dorsal spine highlight
+              layer = 3;
+              shade = 3;
+            } else {
+              layer = 2;
+              // Kohaku patterned patches on Fish 1 vs sleek gradient on Fish 2
+              if (fishId === 1) {
+                const patch = Math.sin(u * 13.0 + normR * 2.2);
+                shade = patch > 0.15 ? 3 : patch > -0.35 ? 2 : 1;
+              } else {
+                shade = absR < 0.5 ? 2 : 1;
+              }
+            }
+
+            // Eyes near the head (u ~ 0.08)
+            if (u > 0.06 && u < 0.11 && absR > 0.52 && absR < 0.82) {
+              layer = 3;
+              shade = 3;
+            }
+
+            plotCell(px, py, layer, fishId, shade, (i * 31 + (s + 20) * 13) & 511);
+          }
+        }
+      }
+
+      let lastTime = 0;
+      let simTime = 0;
+
+      function render(now) {
+        requestAnimationFrame(render);
+
+        if (!lastTime) lastTime = now;
+        const dt = Math.min(0.05, (now - lastTime) * 0.001);
+        lastTime = now;
+
+        // Advance simulation at permanent 0.6x speed
+        simTime += dt * SPEED_MULT;
+
+        const theme = isDark ? THEMES.dark : THEMES.light;
+
+        // Clear background
+        ctx.fillStyle = theme.bg;
+        ctx.fillRect(0, 0, W, H);
+
+        // Reset ASCII grid buffers
+        gridLayer.fill(0);
+        gridFish.fill(0);
+        gridShade.fill(0);
+
+        // Clockwise orbit angle & swimming undulation phase
+        const orbitAngle = simTime * 0.52;
+        const swimPhase = simTime * 4.4;
+
+        // Stamp Fish 1 (Crimson Kohaku) and Fish 2 (Sumi/Ivory) exactly 180° (Math.PI) apart
+        stampCurvedKoi(orbitAngle, swimPhase, 1);
+        stampCurvedKoi(orbitAngle + Math.PI, swimPhase + Math.PI * 0.75, 2);
+
+        // Update interactive ripples
+        for (let i = ripples.length - 1; i >= 0; i--) {
+          const rp = ripples[i];
+          rp.r += dt * 95 * SPEED_MULT + dt * 45;
+          rp.alpha = Math.max(0, 1 - rp.r / rp.maxR);
+          if (rp.alpha <= 0) ripples.splice(i, 1);
+        }
+
+        // Configure monospace ASCII typography
+        ctx.font = `500 ${Math.round(cellH * 0.92)}px "JetBrains Mono", monospace`;
+        ctx.textBaseline = 'top';
+
+        const shimmerTick = Math.floor(simTime * 7);
+
+        // Single-pass ASCII grid render
+        for (let r = 0; r < rows; r++) {
+          const py = r * cellH;
+          for (let c = 0; c < cols; c++) {
+            const idx = r * cols + c;
+            const px = c * cellW;
+            const layer = gridLayer[idx];
+
+            if (layer > 0) {
+              const fishId = gridFish[idx];
+              const shade = gridShade[idx];
+              const seed = gridSeed[idx];
+
+              // Select character based on anatomical layer + gentle ASCII shimmer
+              let charIdx = 0;
+              if (layer === 3) {
+                charIdx = 8 + ((seed + shimmerTick) % 3); // '%', '#', '@'
+              } else if (layer === 2) {
+                charIdx = 4 + ((seed + shimmerTick) % 4); // '+', '*', 'o', 's'
+              } else {
+                charIdx = (seed + shimmerTick) % 4;     // '.', ':', '-', '~'
+              }
+
+              const palette = fishId === 1 ? theme.fish0 : theme.fish1;
+              ctx.fillStyle = palette[shade];
+              ctx.fillText(DENSITY_CHARS[charIdx], px, py);
+            } else {
+              // Subtle ambient water texture & interactive ripple rings
+              const dx = px - Cx;
+              const dy = py - Cy;
+              const distCenter = Math.hypot(dx, dy);
+
+              let rippleHit = false;
+              for (let k = 0; k < ripples.length; k++) {
+                const rp = ripples[k];
+                const d = Math.hypot(px - rp.x, py - rp.y);
+                if (Math.abs(d - rp.r) < cellW * 1.15 && rp.alpha > 0.08) {
+                  rippleHit = true;
+                  break;
+                }
+              }
+
+              if (rippleHit) {
+                ctx.fillStyle = theme.ripple;
+                ctx.fillText('~', px, py);
+              } else {
+                // Sparse meditative pond water flecks
+                const hash = (r * 73856093) ^ (c * 19349663);
+                if ((hash & 63) === 0) {
+                  const wave = Math.sin(distCenter * 0.04 - simTime * 1.8);
+                  if (wave > 0.25) {
+                    ctx.fillStyle = theme.water;
+                    const wChar = WATER_CHARS[(Math.abs(hash) + Math.floor(simTime * 2)) % WATER_CHARS.length];
+                    ctx.fillText(wChar, px, py);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      window.addEventListener('resize', fit);
+      window.addEventListener('load', () => {
+        applyThemeUI();
+        fit();
+        requestAnimationFrame(render);
+      });
+    })();
+  </script>
+</body>
+</html>
